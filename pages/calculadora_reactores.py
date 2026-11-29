@@ -213,10 +213,10 @@ def pagina_entrada():
         if flujo_tipo == "Másico (de A)":
             mw = st.number_input("Masa molar de A (g/mol):", min_value=0.01, value=mw, step=1.0)
 
+    st.markdown("---")
     c3, c4 = st.columns(2)
     
     # ---- 3. Cinética y alimentación
-    st.markdown("---")
     with c3:
         st.subheader("3. Cinética y alimentación")
         orden = st.selectbox("Orden de reacción (n):", ORDENES, index=idx(ORDENES, p["orden"]),
