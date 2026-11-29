@@ -179,7 +179,7 @@ def pagina_entrada():
     st.title("Calculadora de Reactores Ideales: RTCA y RTFP")
     st.caption("Paso 1 de 2 · Captura los datos del sistema y presiona **Calcular**.")
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2 = st.columns(2)
 
     # ---- 1. Sistema
     with c1:
@@ -214,8 +214,8 @@ def pagina_entrada():
             mw = st.number_input("Masa molar de A (g/mol):", min_value=0.01, value=mw, step=1.0)
 
     # ---- 3. Cinética y alimentación
-    with c3:
-        st.subheader("3. Cinética y alimentación")
+    st.markdown("---")
+    st.subheader("3. Cinética y alimentación")
         orden = st.selectbox("Orden de reacción (n):", ORDENES, index=idx(ORDENES, p["orden"]),
                              format_func=lambda v: f"{v:g}")
         st.caption("Reacción A → productos, con  −rA = k·CA^n")
