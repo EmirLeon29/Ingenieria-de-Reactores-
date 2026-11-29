@@ -213,32 +213,35 @@ def pagina_entrada():
         if flujo_tipo == "Másico (de A)":
             mw = st.number_input("Masa molar de A (g/mol):", min_value=0.01, value=mw, step=1.0)
 
+    c3, c4 = st.columns(2)
+    
     # ---- 3. Cinética y alimentación
     st.markdown("---")
-    st.subheader("3. Cinética y alimentación")
-    orden = st.selectbox("Orden de reacción (n):", ORDENES, index=idx(ORDENES, p["orden"]),
-                         format_func=lambda v: f"{v:g}")
-    st.caption("Reacción A → productos, con  −rA = k·CA^n")
-    k_ref = st.number_input(f"Constante cinética k ({k_unidades(orden)}):",
-                            min_value=0.0001, value=float(p["k_ref"]), step=0.05, format="%.4f")
-    usar_arr = st.checkbox("Corregir k con la temperatura (Arrhenius)", value=p["usar_arr"])
-    ea, t_ref = float(p["ea"]), float(p["t_ref"])
-    if usar_arr:
-        ea = st.number_input("Energía de activación Ea (kJ/mol):", min_value=0.0, value=ea, step=5.0)
-        t_ref = st.number_input(f"Temperatura a la que se midió k ({t_unit}):", value=t_ref, step=5.0)
+    with c3:
+        st.subheader("3. Cinética y alimentación")
+        orden = st.selectbox("Orden de reacción (n):", ORDENES, index=idx(ORDENES, p["orden"]),
+                             format_func=lambda v: f"{v:g}")
+        st.caption("Reacción A → productos, con  −rA = k·CA^n")
+        k_ref = st.number_input(f"Constante cinética k ({k_unidades(orden)}):",
+                                min_value=0.0001, value=float(p["k_ref"]), step=0.05, format="%.4f")
+        usar_arr = st.checkbox("Corregir k con la temperatura (Arrhenius)", value=p["usar_arr"])
+        ea, t_ref = float(p["ea"]), float(p["t_ref"])
+        if usar_arr:
+            ea = st.number_input("Energía de activación Ea (kJ/mol):", min_value=0.0, value=ea, step=5.0)
+            t_ref = st.number_input(f"Temperatura a la que se midió k ({t_unit}):", value=t_ref, step=5.0)
 
-    fase = st.radio("Fase de la alimentación:", FASES, index=idx(FASES, p["fase"]), horizontal=True)
-    ca0, y_a0 = float(p["ca0"]), float(p["y_a0"])
-    if fase == "Líquida":
-        ca0 = st.number_input("Concentración inicial CA0 (mol/L):", min_value=0.0001, value=ca0, step=0.1)
-        st.caption("En fase líquida la presión no entra al cálculo.")
-    else:
-        y_a0 = st.number_input("Fracción molar de A en la alimentación (yA0):",
-                               min_value=0.001, max_value=1.0, value=y_a0, step=0.05)
-        T_K = temp + 273.15 if t_unit == "°C" else temp
-        if T_K > 0:
-            ca0_calc = y_a0 * pres * PRES[p_unit] / (R_ATM * T_K)
-            st.caption(f"CA0 = yA0·P/(R·T) = **{ca0_calc:.4f} mol/L**")
+        fase = st.radio("Fase de la alimentación:", FASES, index=idx(FASES, p["fase"]), horizontal=True)
+        ca0, y_a0 = float(p["ca0"]), float(p["y_a0"])
+        if fase == "Líquida":
+            ca0 = st.number_input("Concentración inicial CA0 (mol/L):", min_value=0.0001, value=ca0, step=0.1)
+            st.caption("En fase líquida la presión no entra al cálculo.")
+        else:
+            y_a0 = st.number_input("Fracción molar de A en la alimentación (yA0):",
+                                   min_value=0.001, max_value=1.0, value=y_a0, step=0.05)
+            T_K = temp + 273.15 if t_unit == "°C" else temp
+            if T_K > 0:
+                ca0_calc = y_a0 * pres * PRES[p_unit] / (R_ATM * T_K)
+                st.caption(f"CA0 = yA0·P/(R·T) = **{ca0_calc:.4f} mol/L**")
 
     st.markdown("---")
     st.subheader("4. ¿Qué deseas calcular?")
