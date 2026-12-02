@@ -418,11 +418,11 @@ st.markdown("---")
 st.markdown(
     """
     Integrantes.
-    - Andrés Hernandez Juan Pablo 
-    - Escalante Perez Sundhury Sarahi 
-    - Hernandez Perez Oscar Daniel  
-    - León Salinas Emir Armando
-    - Manzano Bermúdez Armando Eduardo
+    - Andrés Hernandez Juan Pablo juanpah80@gmail.com
+    - Escalante Perez Sundhury Sarahi sundhuryescalante14@gmail.com
+    - Hernandez Perez Oscar Daniel  oscardanielhp21@gmail.com
+    - León Salinas Emir Armando emirarmandoleonsalinas@gmail.com
+    - Manzano Bermúdez Armando Eduardo armandomanzano2004@gmail.com
 
     """
 )
