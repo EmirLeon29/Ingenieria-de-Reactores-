@@ -110,7 +110,7 @@ ORDENES = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
 ARREGLOS = ["Tanque Individual", "Tanques en Serie", "Tanques en Paralelo"]
 TIPOS = ["RTCA (Mezcla Completa)", "RTFP (Flujo Pistón)"]
 FASES = ["Líquida", "Gas ideal"]
-OBJETIVOS = ["Conversión (X)", "Tiempo de permanencia total (τ)"]
+OBJETIVOS = ["Conversión de A (X)", "Tiempo de permanencia total (τ)"]
 DATOS_CONOCIDOS = ["τ total (min)", "Volumen total V (L)"]
 
 # factores a unidades base: atm | L/min | mol/min | g/min
@@ -121,29 +121,32 @@ FLUJOS = {
     "Másico (de A)": {"g/min": 1.0, "g/h": 1 / 60, "kg/h": 1000 / 60, "kg/min": 1000.0},
 }
 AYUDA_FLUJO = {
-    "Volumétrico": "Caudal total Q de la corriente que entra al sistema.",
-    "Molar (de A)": "Flujo molar del reactivo A en la alimentación (FA0).",
+    "Volumétrico": "Caudal total Q de la corriente que entra al sistema (el flujo de A y de B sale de Q y de la composición).",
+    "Molar (de A)": "Flujo molar del reactivo A en la alimentación (FA0); B se obtiene con la composición.",
     "Másico (de A)": "Flujo másico del reactivo A; se convierte a molar con su masa molar.",
 }
 
 DEFAULTS = dict(
     arreglo="Tanque Individual", tipo=TIPOS[0], n_tanques=3,
-    orden=1.0, k_ref=0.25, usar_arr=False, ea=50.0, t_ref=25.0,
-    fase="Líquida", ca0=1.0, y_a0=1.0,
+    orden_a=1.0, orden_b=1.0, nu=1.0, k_ref=0.25, usar_arr=False, ea=50.0, t_ref=25.0,
+    fase="Líquida", ca0=1.0, cb0=1.0, y_a0=0.5, y_b0=0.5,
     temp=25.0, t_unit="°C", pres=1.0, p_unit="atm",
-    flujo_tipo="Volumétrico", flujo_unit="L/min", flujo_val=10.0, mw=60.0,
-    objetivo=OBJETIVOS[0], dato=DATOS_CONOCIDOS[0], tau=5.0, vol=50.0, x_pct=80.0,
+    flujo_tipo="Volumétrico", flujo_unit="L/min", flujo_val=10.0, mw=60.0, mw_b=40.0,
+    objetivo=OBJETIVOS[0], dato=DATOS_CONOCIDOS[0], tau=5.0, vol=50.0, x_pct=50.0,
 )
 
 
-def k_unidades(n):
-    if n == 0:
+def k_unidades(q):
+    """Unidades de k según el orden global q = m + n (base mol/L y min)."""
+    if q == 0:
         return "mol/(L·min)"
-    if n == 1:
+    if q == 1:
         return "1/min"
-    if n == 2:
+    if q == 2:
         return "L/(mol·min)"
-    return f"(mol/L)^{1 - n:g} · 1/min"
+    if q == 3:
+        return "L²/(mol²·min)"
+    return f"(mol/L)^{1 - q:g} · 1/min"
 
 
 def idx(opciones, valor):
@@ -151,76 +154,156 @@ def idx(opciones, valor):
 
 
 # =====================================================================
-# MOTOR DE CÁLCULO  (-rA = k·CA^n, densidad constante, isotérmico)
+# MOTOR DE CÁLCULO
+#   A + ν·B → productos      −rA = k·CA^m·CB^n
+#   densidad constante, isotérmico, reactores ideales
+#   CB = CB_in − ν·(CA_in − CA)      (δ = CA_in − CA = A consumido)
 # =====================================================================
-def ca_cstr(ca_in, tau, k, n):
-    """Concentración de salida de un RTCA: CA_in - CA = k·τ·CA^n (bisección)."""
-    ca_in, tau = np.broadcast_arrays(np.asarray(ca_in, float), np.asarray(tau, float))
-    if n == 0:
-        return np.maximum(ca_in - k * tau, 0.0)
+_XG, _WG = np.polynomial.legendre.leggauss(64)
+
+
+def pot(c, e, ref):
+    """c**e con la convención 0**e = 0 (también si e = 0) cuando el reactivo se agotó."""
+    c = np.asarray(c, float)
+    with np.errstate(all="ignore"):
+        return np.where(c > 1e-12 * ref, c ** e, 0.0)
+
+
+def _dmax(ca_in, cb_in, nu):
+    """Máximo A que puede consumirse (lo limita A o B, el que se agote primero)."""
+    return np.minimum(ca_in, cb_in / nu)
+
+
+def _diverge(ca_in, cb_in, nu, m, n):
+    """True si el tiempo para agotar el reactivo limitante es infinito."""
+    eq = np.abs(ca_in - cb_in / nu) <= 1e-9 * ca_in
+    return np.where(eq, (m + n) >= 1, np.where(ca_in < cb_in / nu, m >= 1, n >= 1))
+
+
+def _integral_pfr(ca_in, cb_in, nu, m, n, delta):
+    """I(δ) = ∫0^δ dδ' / (CA^m·CB^n)  →  τ = I/k  (RTFP). Cuadratura de Gauss-Legendre."""
+    ca_in, cb_in, delta = (np.asarray(v, float) for v in np.broadcast_arrays(ca_in, cb_in, delta))
+    dmax = _dmax(ca_in, cb_in, nu)
+    frac = np.clip(delta / np.where(dmax > 0, dmax, 1.0), 0.0, 1.0)   # dmax = 0: ya no queda reactivo
+    eps = 1e-300
+    ci, bi, dm = ca_in[..., None], cb_in[..., None], dmax[..., None]
+
+    def f(d, jac):
+        a = np.maximum(ci - d, eps)
+        b = np.maximum(bi - nu * d, eps)
+        return jac / (a ** m * b ** n)
+
+    with np.errstate(all="ignore"):
+        # sustitución potencia (singularidades integrables: órdenes < 1)
+        u_up = 1 - (1 - frac) ** 0.25
+        u = u_up[..., None] * (_XG + 1) / 2
+        i1 = u_up / 2 * np.sum(_WG * f(dm * (1 - (1 - u) ** 4), dm * 4 * (1 - u) ** 3), axis=-1)
+        # sustitución logarítmica (cuando la integral diverge al agotarse el reactivo)
+        s_up = -np.log(np.maximum(1 - frac, eps))
+        s = s_up[..., None] * (_XG + 1) / 2
+        i2 = s_up / 2 * np.sum(_WG * f(dm * (1 - np.exp(-s)), dm * np.exp(-s)), axis=-1)
+        return np.where(dmax > 0, np.where(_diverge(ca_in, cb_in, nu, m, n), i2, i1), 0.0)
+
+
+def ca_cstr(ca_in, cb_in, tau, k, nu, m, n):
+    """RTCA: δ = k·τ·CA^m·CB^n  (bisección, función monótona)."""
+    ca_in, cb_in, tau = (np.asarray(v, float) for v in np.broadcast_arrays(ca_in, cb_in, tau))
     lo = np.zeros(ca_in.shape)
-    hi = ca_in.copy()
+    hi = _dmax(ca_in, cb_in, nu).copy()
     for _ in range(70):
         mid = 0.5 * (lo + hi)
-        f = ca_in - mid - k * tau * mid ** n   # decreciente en mid
-        pos = f > 0
-        lo = np.where(pos, mid, lo)
-        hi = np.where(pos, hi, mid)
-    return 0.5 * (lo + hi)
+        r = pot(ca_in - mid, m, ca_in) * pot(cb_in - nu * mid, n, cb_in)
+        neg = mid - k * tau * r < 0          # creciente en mid
+        lo = np.where(neg, mid, lo)
+        hi = np.where(neg, hi, mid)
+    delta = 0.5 * (lo + hi)
+    return ca_in - delta, np.maximum(cb_in - nu * delta, 0.0)
 
 
-def ca_pfr(ca_in, tau, k, n):
-    """Concentración de salida de un RTFP: solución analítica de dC/dτ = -k·C^n."""
-    ca_in, tau = np.broadcast_arrays(np.asarray(ca_in, float), np.asarray(tau, float))
-    if n == 1:
-        return ca_in * np.exp(-k * tau)
-    with np.errstate(all="ignore"):
-        base = ca_in ** (1 - n) + (n - 1) * k * tau
-        return np.where(base > 0, base ** (1 / (1 - n)), 0.0)
+def ca_pfr(ca_in, cb_in, tau, k, nu, m, n):
+    """RTFP: τ = (1/k)·∫ dδ/(CA^m·CB^n)  (se invierte por bisección)."""
+    ca_in, cb_in, tau = (np.asarray(v, float) for v in np.broadcast_arrays(ca_in, cb_in, tau))
+    dmax = _dmax(ca_in, cb_in, nu)
+    lo = np.zeros(ca_in.shape)
+    hi = dmax.copy()
+    for _ in range(55):
+        mid = 0.5 * (lo + hi)
+        neg = _integral_pfr(ca_in, cb_in, nu, m, n, mid) / k - tau < 0
+        lo = np.where(neg, mid, lo)
+        hi = np.where(neg, hi, mid)
+    delta = 0.5 * (lo + hi)
+    t_max = _integral_pfr(ca_in, cb_in, nu, m, n, dmax) / k
+    agotado = (~_diverge(ca_in, cb_in, nu, m, n)) & (tau >= t_max)   # se consume todo en tiempo finito
+    delta = np.where(agotado, dmax, delta)
+    return ca_in - delta, np.maximum(cb_in - nu * delta, 0.0)
 
 
-def conversion_desde_tau(es_rtca, paralelo, n_et, ca0, tau_total, k, n):
+def etapa(es_rtca, ca_in, cb_in, tau, k, nu, m, n):
+    return (ca_cstr if es_rtca else ca_pfr)(ca_in, cb_in, tau, k, nu, m, n)
+
+
+def conversion_desde_tau(es_rtca, paralelo, n_et, ca0, cb0, tau_total, k, nu, m, n):
+    """Conversión global de A. En RTFP, N reactores en serie equivalen a uno con el τ total."""
     tau_total = np.asarray(tau_total, float)
-    etapas = 1 if paralelo else n_et
-    tau_i = tau_total if paralelo else tau_total / n_et
+    if paralelo or (not es_rtca):
+        etapas, tau_i = 1, tau_total
+    else:
+        etapas, tau_i = n_et, tau_total / n_et
     ca = np.full(tau_total.shape, float(ca0))
+    cb = np.full(tau_total.shape, float(cb0))
     for _ in range(etapas):
-        ca = ca_cstr(ca, tau_i, k, n) if es_rtca else ca_pfr(ca, tau_i, k, n)
+        ca, cb = etapa(es_rtca, ca, cb, tau_i, k, nu, m, n)
     return 1 - ca / ca0
 
 
-def tau_requerida(es_rtca, paralelo, n_et, ca0, x, k, n):
-    ca_t = ca0 * (1 - x)
+def x_maxima(ca0, cb0, nu):
+    return float(min(1.0, cb0 / (nu * ca0)))
+
+
+def tau_requerida(es_rtca, paralelo, n_et, ca0, cb0, x, k, nu, m, n):
+    delta = x * ca0
     if not es_rtca:
-        if n == 1:
-            return np.log(ca0 / ca_t) / k
-        return (ca0 ** (1 - n) - ca_t ** (1 - n)) / ((1 - n) * k)
-    tau_unico = (ca0 - ca_t) / (k * ca_t ** n)
+        return float(_integral_pfr(ca0, cb0, nu, m, n, delta)) / k
+    r = float(pot(ca0 - delta, m, ca0) * pot(cb0 - nu * delta, n, cb0))
+    tau_unico = delta / (k * r)
     if paralelo or n_et == 1:
         return float(tau_unico)
-    lo, hi = 0.0, float(tau_unico)   # el total en serie nunca supera al de un solo tanque
+    lo, hi = 0.0, float(tau_unico)   # en serie el τ total nunca supera al de un solo tanque
     for _ in range(60):
         mid = 0.5 * (lo + hi)
-        if float(conversion_desde_tau(True, False, n_et, ca0, mid, k, n)) < x:
+        if float(conversion_desde_tau(True, False, n_et, ca0, cb0, mid, k, nu, m, n)) < x:
             lo = mid
         else:
             hi = mid
     return 0.5 * (lo + hi)
 
 
-def perfil(es_rtca, paralelo, n_et, ca0, tau_total, k, n):
-    """Lista de (CA_entrada, CA_salida, τ_i) por reactor."""
+def perfil(es_rtca, paralelo, n_et, ca0, cb0, tau_total, k, nu, m, n):
+    """Lista de (CA_entrada, CA_salida, CB_entrada, CB_salida, τ_i) por reactor."""
     tau_i = tau_total if paralelo else tau_total / n_et
-    paso = (lambda c: float(ca_cstr(c, tau_i, k, n))) if es_rtca else (lambda c: float(ca_pfr(c, tau_i, k, n)))
-    filas, ca = [], ca0
+
+    def paso(ca, cb):
+        a, b = etapa(es_rtca, ca, cb, tau_i, k, nu, m, n)
+        return float(a), float(b)
+
     if paralelo:
-        c_out = paso(ca0)
-        return [(ca0, c_out, tau_i)] * n_et
+        a, b = paso(ca0, cb0)
+        return [(ca0, a, cb0, b, tau_i)] * n_et
+    filas, ca, cb = [], ca0, cb0
     for _ in range(n_et):
-        c_out = paso(ca)
-        filas.append((ca, c_out, tau_i))
-        ca = c_out
+        a, b = paso(ca, cb)
+        filas.append((ca, a, cb, b, tau_i))
+        ca, cb = a, b
     return filas
+
+
+def limitante(ca0, cb0, nu):
+    ratio = cb0 / (nu * ca0)
+    if abs(ratio - 1) < 1e-9:
+        return "alimentación estequiométrica (A y B se agotan a la vez)", 1.0
+    if ratio > 1:
+        return "A es el reactivo limitante (B en exceso)", 1.0
+    return f"B es el reactivo limitante: la conversión máxima de A es {ratio * 100:.1f} %", ratio
 
 
 def preparar(p):
@@ -234,7 +317,11 @@ def preparar(p):
     if p["usar_arr"]:
         k = k * np.exp(-p["ea"] * 1000 / R_J * (1 / T - 1 / Tref))
 
-    ca0 = p["ca0"] if p["fase"] == "Líquida" else p["y_a0"] * P_atm / (R_ATM * T)
+    if p["fase"] == "Líquida":
+        ca0, cb0 = p["ca0"], p["cb0"]
+    else:
+        ca0 = p["y_a0"] * P_atm / (R_ATM * T)
+        cb0 = p["y_b0"] * P_atm / (R_ATM * T)
 
     val = p["flujo_val"] * FLUJOS[p["flujo_tipo"]][p["flujo_unit"]]
     if p["flujo_tipo"] == "Volumétrico":
@@ -246,7 +333,7 @@ def preparar(p):
     else:
         FA0 = val / p["mw"]
         Q = FA0 / ca0
-    return dict(T=T, P_atm=P_atm, k=k, ca0=ca0, Q=Q, FA0=FA0)
+    return dict(T=T, P_atm=P_atm, k=k, ca0=ca0, cb0=cb0, Q=Q, FA0=FA0, FB0=cb0 * Q)
 
 
 def calcular(p):
@@ -254,20 +341,24 @@ def calcular(p):
     es_rtca = "RTCA" in p["tipo"]
     paralelo = p["arreglo"] == "Tanques en Paralelo"
     N = 1 if p["arreglo"] == "Tanque Individual" else p["n_tanques"]
-    n, k, ca0 = p["orden"], d["k"], d["ca0"]
+    m, n, nu = p["orden_a"], p["orden_b"], p["nu"]
+    k, ca0, cb0 = d["k"], d["ca0"], d["cb0"]
 
     if p["objetivo"] == OBJETIVOS[0]:
         tau = p["tau"] if p["dato"] == DATOS_CONOCIDOS[0] else p["vol"] / d["Q"]
     else:
-        tau = tau_requerida(es_rtca, paralelo, N, ca0, p["x_pct"] / 100, k, n)
+        tau = tau_requerida(es_rtca, paralelo, N, ca0, cb0, p["x_pct"] / 100, k, nu, m, n)
 
-    filas = perfil(es_rtca, paralelo, N, ca0, tau, k, n)
-    ca_final = filas[-1][1]
+    filas = perfil(es_rtca, paralelo, N, ca0, cb0, tau, k, nu, m, n)
+    ca_final, cb_final = filas[-1][1], filas[-1][3]
     x_final = 1 - ca_final / ca0
     V_total = tau * d["Q"]   # en paralelo: N ramas con Q/N y τ cada una → mismo V total
-    d.update(es_rtca=es_rtca, paralelo=paralelo, N=N, n=n, tau=tau, filas=filas,
-             ca_final=ca_final, x=x_final, V=V_total, V_i=V_total / N,
-             FA_out=d["FA0"] * (1 - x_final), rA_out=k * ca_final ** n)
+    lim_txt, x_max = limitante(ca0, cb0, nu)
+    d.update(es_rtca=es_rtca, paralelo=paralelo, N=N, m=m, n=n, nu=nu, tau=tau, filas=filas,
+             ca_final=ca_final, cb_final=cb_final, x=x_final, xb=1 - cb_final / cb0,
+             V=V_total, V_i=V_total / N, x_max=x_max, lim_txt=lim_txt,
+             FA_out=d["FA0"] * (1 - x_final), FB_out=d["FB0"] * (cb_final / cb0),
+             rA_out=float(k * pot(ca_final, m, ca0) * pot(cb_final, n, cb0)))
     return d
 
 
@@ -282,7 +373,7 @@ def tarjeta(nombre):
         return st.container(border=True)
 
 
-def encabezado(actual, subtitulo="Calculadora de reactores ideales · RTCA y RTFP · órdenes de reacción 0 a 3"):
+def encabezado(actual, subtitulo="Reactores ideales RTCA y RTFP · reacción A + B con composición ajustable"):
     pasos = ["Sistema y cinética", "Caudales", "Condiciones y objetivo", "Resultados"]
     html = ""
     for i, t in enumerate(pasos, start=1):
@@ -358,7 +449,7 @@ def pagina_entrada():
     # ------------------------------------------------ PASO 1
     with tarjeta("paso1"):
         titulo_paso(1, "Sistema de reactores y cinética",
-                    "Define cómo están dispuestos los reactores y qué reacción ocurre.")
+                    "Define cómo están dispuestos los reactores y cuál es la reacción entre A y B.")
         c1, c2 = st.columns(2)
         with c1:
             subtitulo("Reactores")
@@ -371,14 +462,20 @@ def pagina_entrada():
                 st.caption("Los N reactores son idénticos (mismo volumen).")
         with c2:
             subtitulo("Cinética")
-            orden = st.selectbox("Orden de reacción (n)", ORDENES, index=idx(ORDENES, p["orden"]),
-                                 format_func=lambda v: f"{v:g}")
-            st.caption("Reacción A → productos, con  −rA = k·CA^n")
+            st.caption("Reacción  A + ν B → productos,  con  −rA = k · CA^m · CB^n")
+            o1, o2 = st.columns(2)
+            orden_a = o1.selectbox("Orden respecto a A (m)", ORDENES, index=idx(ORDENES, p["orden_a"]),
+                                   format_func=lambda v: f"{v:g}")
+            orden_b = o2.selectbox("Orden respecto a B (n)", ORDENES, index=idx(ORDENES, p["orden_b"]),
+                                   format_func=lambda v: f"{v:g}")
+            nu = st.number_input("Coeficiente estequiométrico de B (ν)", min_value=0.01,
+                                 value=float(p["nu"]), step=0.5,
+                                 help="Moles de B que se consumen por cada mol de A que reacciona.")
             k_ref = st.number_input("Constante cinética k", min_value=0.0001,
                                     value=float(p["k_ref"]), step=0.05, format="%.4f",
                                     help="Si activas Arrhenius en el paso 3, este valor se toma como k a la "
                                          "temperatura de referencia.")
-            st.caption(f"Unidades de k: **{k_unidades(orden)}**")
+            st.caption(f"Orden global = {orden_a + orden_b:g} · Unidades de k: **{k_unidades(orden_a + orden_b)}**")
         if paso == 1:
             if st.button("Continuar a caudales ⬇", key="ir_paso2", type="primary"):
                 avanzar(2)
@@ -396,9 +493,12 @@ def pagina_entrada():
             a, b = st.columns([2, 1])
             flujo_val = a.number_input("Flujo", min_value=0.0001, value=float(p["flujo_val"]), step=1.0)
             flujo_unit = b.selectbox("Unidad", unidades, index=idx(unidades, p["flujo_unit"]))
-            mw = float(p["mw"])
+            mw, mw_b = float(p["mw"]), float(p["mw_b"])
             if flujo_tipo == "Másico (de A)":
-                mw = st.number_input("Masa molar de A (g/mol)", min_value=0.01, value=mw, step=1.0)
+                w1, w2 = st.columns(2)
+                mw = w1.number_input("Masa molar de A (g/mol)", min_value=0.01, value=mw, step=1.0)
+                mw_b = w2.number_input("Masa molar de B (g/mol)", min_value=0.01, value=mw_b, step=1.0,
+                                       help="Solo se usa para mostrar el flujo másico de B en los resultados.")
             if paso == 2:
                 if st.button("Continuar a condiciones ⬇", key="ir_paso3", type="primary"):
                     avanzar(3)
@@ -408,7 +508,7 @@ def pagina_entrada():
         ancla("paso-3")
         with tarjeta("paso3"):
             titulo_paso(3, "Condiciones de operación y objetivo",
-                        "Temperatura, presión, fase de la alimentación y qué quieres calcular.")
+                        "Temperatura, presión, composición de los reactivos A y B, y qué quieres calcular.")
 
             subtitulo("Temperatura y presión")
             a1, a2, a3, a4 = st.columns([2, 1, 2, 1])
@@ -424,23 +524,38 @@ def pagina_entrada():
                 ea = e1.number_input("Energía de activación Ea (kJ/mol)", min_value=0.0, value=ea, step=5.0)
                 t_ref = e2.number_input(f"Temperatura a la que se midió k ({t_unit})", value=t_ref, step=5.0)
 
-            subtitulo("Fase y composición de la alimentación")
+            subtitulo("Reactivos A y B: fase y composición de la alimentación")
             fase = st.radio("Fase de la alimentación", FASES, index=idx(FASES, p["fase"]), horizontal=True)
-            ca0, y_a0 = float(p["ca0"]), float(p["y_a0"])
+            ca0, cb0 = float(p["ca0"]), float(p["cb0"])
+            y_a0, y_b0 = float(p["y_a0"]), float(p["y_b0"])
             T_K = temp + 273.15 if t_unit == "°C" else temp
+            comp_invalida = False
+            q1, q2 = st.columns(2)
             if fase == "Líquida":
-                ca0 = st.number_input("Concentración inicial CA0 (mol/L)", min_value=0.0001, value=ca0, step=0.1)
+                ca0 = q1.number_input("Concentración inicial de A, CA0 (mol/L)", min_value=0.0001, value=ca0, step=0.1)
+                cb0 = q2.number_input("Concentración inicial de B, CB0 (mol/L)", min_value=0.0001, value=cb0, step=0.1)
                 st.caption("En fase líquida la presión no entra al cálculo.")
             else:
-                y_a0 = st.number_input("Fracción molar de A en la alimentación (yA0)",
-                                       min_value=0.001, max_value=1.0, value=y_a0, step=0.05)
+                y_a0 = q1.number_input("Fracción molar de A, yA0", min_value=0.001, max_value=1.0, value=y_a0, step=0.05)
+                y_b0 = q2.number_input("Fracción molar de B, yB0", min_value=0.001, max_value=1.0, value=y_b0, step=0.05)
+                suma = y_a0 + y_b0
+                if suma > 1 + 1e-9:
+                    comp_invalida = True
+                    st.error(f"yA0 + yB0 = {suma:.3f} no puede ser mayor que 1.")
+                else:
+                    st.caption(f"Fracción de inertes = {1 - suma:.3f}")
                 if T_K > 0:
-                    ca0_calc = y_a0 * pres * PRES[p_unit] / (R_ATM * T_K)
-                    st.caption(f"CA0 = yA0·P/(R·T) = **{ca0_calc:.4f} mol/L**")
+                    ca0 = y_a0 * pres * PRES[p_unit] / (R_ATM * T_K)
+                    cb0 = y_b0 * pres * PRES[p_unit] / (R_ATM * T_K)
+                    st.caption(f"CA0 = yA0·P/(R·T) = **{ca0:.4f} mol/L**   ·   CB0 = yB0·P/(R·T) = **{cb0:.4f} mol/L**")
+
+            lim_txt, x_max = limitante(ca0, cb0, nu)
+            st.caption(f"Relación CB0/CA0 = **{cb0 / ca0:.3f}**  ·  ν = **{nu:g}**  ·  {lim_txt}.")
 
             subtitulo("¿Qué deseas calcular?")
             objetivo = st.radio("Objetivo", OBJETIVOS, index=idx(OBJETIVOS, p["objetivo"]), horizontal=True)
             dato, tau, vol, x_pct = p["dato"], float(p["tau"]), float(p["vol"]), float(p["x_pct"])
+            x_invalida = False
             if objetivo == OBJETIVOS[0]:
                 dato = st.radio("Dato conocido", DATOS_CONOCIDOS, index=idx(DATOS_CONOCIDOS, p["dato"]),
                                 horizontal=True)
@@ -449,20 +564,25 @@ def pagina_entrada():
                 else:
                     vol = st.number_input("Volumen total V (L)", min_value=0.1, value=vol, step=5.0)
             else:
-                x_pct = st.slider("Conversión deseada (%)", 1.0, 99.0, x_pct)
+                x_pct = st.slider("Conversión deseada de A (%)", 1.0, 99.0, x_pct)
+                if x_pct / 100 >= x_max * 0.9999:
+                    x_invalida = True
+                    st.error(f"Con esta composición B limita la reacción: la conversión máxima de A es "
+                             f"{x_max * 100:.1f} %. Elige un valor menor o aumenta CB0.")
 
             st.info("Supuestos: isotérmico, densidad constante (sin cambio de volumen por reacción) "
-                    "y reactores ideales. En fase gas, CA0 se obtiene con gas ideal.")
+                    "y reactores ideales. En fase gas, las concentraciones se obtienen con gas ideal.")
 
             temp_invalida = T_K <= 0
             if temp_invalida:
                 st.error("La temperatura debe ser mayor que el cero absoluto.")
-            if st.button("Calcular ➜", type="primary", disabled=temp_invalida):
+            if st.button("Calcular ➜", type="primary", disabled=(temp_invalida or comp_invalida or x_invalida)):
                 st.session_state["params"] = dict(
-                    arreglo=arreglo, tipo=tipo, n_tanques=n_tanques, orden=orden, k_ref=k_ref,
-                    usar_arr=usar_arr, ea=ea, t_ref=t_ref, fase=fase, ca0=ca0, y_a0=y_a0,
+                    arreglo=arreglo, tipo=tipo, n_tanques=n_tanques, orden_a=orden_a, orden_b=orden_b,
+                    nu=nu, k_ref=k_ref, usar_arr=usar_arr, ea=ea, t_ref=t_ref,
+                    fase=fase, ca0=ca0, cb0=cb0, y_a0=y_a0, y_b0=y_b0,
                     temp=temp, t_unit=t_unit, pres=pres, p_unit=p_unit,
-                    flujo_tipo=flujo_tipo, flujo_unit=flujo_unit, flujo_val=flujo_val, mw=mw,
+                    flujo_tipo=flujo_tipo, flujo_unit=flujo_unit, flujo_val=flujo_val, mw=mw, mw_b=mw_b,
                     objetivo=objetivo, dato=dato, tau=tau, vol=vol, x_pct=x_pct,
                 )
                 st.session_state["pagina"] = "resultados"
@@ -480,56 +600,70 @@ def pagina_entrada():
 def pagina_resultados():
     p = st.session_state["params"]
     r = calcular(p)
-    n, k, ca0 = r["n"], r["k"], r["ca0"]
+    m, n, nu, k, ca0, cb0 = r["m"], r["n"], r["nu"], r["k"], r["ca0"], r["cb0"]
 
-    encabezado(4, f"{p['arreglo']} · {p['tipo']} · N = {r['N']} · orden n = {n:g}")
+    encabezado(4, f"{p['arreglo']} · {p['tipo']} · N = {r['N']} · −rA = k·CA^{m:g}·CB^{n:g} · ν = {nu:g}")
     if st.button("⬅ Modificar datos"):
         st.session_state["pagina"] = "entrada"
         st.session_state["paso"] = 3
         st.rerun()
 
-    if n < 1 and r["x"] > 0.9999:
-        st.info("Con orden < 1 la reacción puede consumir todo el reactivo en un tiempo finito: "
-                "el τ o el volumen dados alcanzan o superan la conversión completa.")
+    if r["x"] > r["x_max"] * 0.9999 and r["x_max"] < 1:
+        st.info(f"B es el reactivo limitante: se alcanza la conversión máxima posible de A "
+                f"({r['x_max'] * 100:.1f} %) y el resto de A no puede reaccionar.")
+    elif r["x"] > 0.9999:
+        st.info("El reactivo se consume por completo: el τ o el volumen dados alcanzan o superan la conversión "
+                "completa (posible cuando el orden es < 1).")
 
     m1, m2, m3 = st.columns(3)
-    m1.metric("Conversión global (X)", f"{r['x'] * 100:.2f} %")
+    m1.metric("Conversión de A (X)", f"{r['x'] * 100:.2f} %")
     m2.metric("Tiempo de permanencia total (τ)", f"{r['tau']:.3f} min")
     m3.metric("Volumen total (V)", f"{r['V']:.2f} L", f"{r['V'] / 1000:.4f} m³", delta_color="off")
 
     m4, m5, m6 = st.columns(3)
-    m4.metric("Volumen por reactor", f"{r['V_i']:.2f} L")
-    m5.metric("CA a la salida", f"{r['ca_final']:.4f} mol/L")
-    m6.metric("Velocidad final (−rA)", f"{r['rA_out']:.4g} mol/(L·min)")
+    m4.metric("CA a la salida", f"{r['ca_final']:.4f} mol/L")
+    m5.metric("CB a la salida", f"{r['cb_final']:.4f} mol/L")
+    m6.metric("Conversión de B", f"{r['xb'] * 100:.2f} %")
+
+    m7, m8, m9 = st.columns(3)
+    m7.metric("Volumen por reactor", f"{r['V_i']:.2f} L")
+    m8.metric("Velocidad final (−rA)", f"{r['rA_out']:.4g} mol/(L·min)")
+    m9.metric("Relación CB0/CA0", f"{cb0 / ca0:.3f}")
 
     with tarjeta("balance"):
         titulo_paso("Σ", "Balance y condiciones de alimentación", "Valores calculados a partir de tus datos.")
         resumen = {
-            "k a la temperatura de operación": f"{k:.4g} {k_unidades(n)}",
+            "k a la temperatura de operación": f"{k:.4g} {k_unidades(m + n)}",
+            "Orden global (m + n)": f"{m + n:g}",
             "T de operación": f"{r['T']:.2f} K ({r['T'] - 273.15:.2f} °C)",
             "P de operación": f"{r['P_atm']:.3f} atm",
-            "CA0": f"{ca0:.4f} mol/L",
+            "CA0 / CB0": f"{ca0:.4f} / {cb0:.4f} mol/L",
+            "Reactivo limitante": r["lim_txt"],
             "Flujo volumétrico Q": f"{r['Q']:.4g} L/min",
-            "Flujo molar de A a la entrada (FA0)": f"{r['FA0']:.4g} mol/min",
-            "Flujo molar de A a la salida (FA)": f"{r['FA_out']:.4g} mol/min",
+            "FA entrada → salida": f"{r['FA0']:.4g} → {r['FA_out']:.4g} mol/min",
+            "FB entrada → salida": f"{r['FB0']:.4g} → {r['FB_out']:.4g} mol/min",
             "A convertido": f"{r['FA0'] - r['FA_out']:.4g} mol/min",
+            "B consumido": f"{r['FB0'] - r['FB_out']:.4g} mol/min",
         }
         if p["flujo_tipo"] == "Másico (de A)":
-            resumen["Flujo másico de A sin reaccionar"] = f"{r['FA_out'] * p['mw']:.4g} g/min"
+            resumen["Flujo másico sin reaccionar (A / B)"] = (
+                f"{r['FA_out'] * p['mw']:.4g} / {r['FB_out'] * p['mw_b']:.4g} g/min")
         st.table(pd.DataFrame({"Valor": resumen}))
 
     with tarjeta("detalle"):
-        titulo_paso("R", "Detalle por reactor", "Concentraciones, volumen y conversión en cada etapa.")
+        titulo_paso("R", "Detalle por reactor", "Concentraciones, volumen y conversión de A en cada etapa.")
         filas = []
-        for i, (c_in, c_out, tau_i) in enumerate(r["filas"], start=1):
+        for i, (a_in, a_out, b_in, b_out, tau_i) in enumerate(r["filas"], start=1):
             filas.append({
                 "Reactor": f"R-{i}",
                 "τ (min)": round(tau_i, 4),
                 "V (L)": round(tau_i * (r["Q"] / (r["N"] if r["paralelo"] else 1)), 3),
-                "CA entrada (mol/L)": round(c_in, 5),
-                "CA salida (mol/L)": round(c_out, 5),
-                "X acumulada (%)": round(100 * (1 - c_out / ca0), 2),
-                "X por etapa (%)": round(100 * (1 - c_out / c_in), 2) if c_in > 0 else 0.0,
+                "CA entrada": round(a_in, 5),
+                "CA salida": round(a_out, 5),
+                "CB entrada": round(b_in, 5),
+                "CB salida": round(b_out, 5),
+                "X acumulada de A (%)": round(100 * (1 - a_out / ca0), 2),
+                "X por etapa de A (%)": round(100 * (1 - a_out / a_in), 2) if a_in > 0 else 0.0,
             })
         df = pd.DataFrame(filas)
         st.dataframe(df, hide_index=True)
@@ -538,30 +672,56 @@ def pagina_resultados():
 
     with tarjeta("graficas"):
         if r["paralelo"]:
-            titulo_paso("G", "Conversión de cada rama en paralelo",
+            titulo_paso("G", "Perfiles de cada rama en paralelo",
                         "Las ramas son iguales y operan de forma independiente, por lo que no se acumulan.")
         else:
-            titulo_paso("G", "Perfil de conversión por reactor", "Conversión acumulada y aportada por cada etapa.")
+            titulo_paso("G", "Perfiles por reactor", "Conversión de A y concentraciones a lo largo del sistema.")
         xa = [100 * (1 - f[1] / ca0) for f in r["filas"]]
         xe = [100 * (1 - f[1] / f[0]) if f[0] > 0 else 0 for f in r["filas"]]
         etiquetas = [f"R-{i + 1}" for i in range(r["N"])]
-        fig, ax = plt.subplots(figsize=(8, 3.5))
-        if r["paralelo"]:
-            ax.bar(etiquetas, xa, color=AZUL)
-            ax.set_ylabel("Conversión de la rama (%)")
-        else:
-            ii, w = np.arange(r["N"]), 0.38
-            ax.bar(ii - w / 2, xa, w, color=AZUL, label="Acumulada")
-            ax.bar(ii + w / 2, xe, w, color=CLARO, label="Por etapa")
-            ax.set_xticks(ii)
-            ax.set_xticklabels(etiquetas)
-            ax.set_ylabel("Conversión (%)")
-        ax.set_ylim(0, 105)
-        estilo_grafica(fig, ax)
-        if not r["paralelo"]:
-            leyenda(ax)
-        st.pyplot(fig)
-        plt.close(fig)
+        h1, h2 = st.columns(2)
+
+        with h1:
+            fig, ax = plt.subplots(figsize=(5, 3.5))
+            if r["paralelo"]:
+                ax.bar(etiquetas, xa, color=AZUL)
+                ax.set_ylabel("Conversión de A en la rama (%)")
+            else:
+                ii, w = np.arange(r["N"]), 0.38
+                ax.bar(ii - w / 2, xa, w, color=AZUL, label="Acumulada")
+                ax.bar(ii + w / 2, xe, w, color=CLARO, label="Por etapa")
+                ax.set_xticks(ii)
+                ax.set_xticklabels(etiquetas)
+                ax.set_ylabel("Conversión de A (%)")
+            ax.set_ylim(0, 105)
+            ax.set_title("Conversión de A")
+            estilo_grafica(fig, ax)
+            if not r["paralelo"]:
+                leyenda(ax)
+            st.pyplot(fig)
+            plt.close(fig)
+
+        with h2:
+            if r["paralelo"]:
+                cats = ["Alimentación", "Salida de rama"]
+                va = [ca0, r["ca_final"]]
+                vb = [cb0, r["cb_final"]]
+            else:
+                cats = ["Alim."] + etiquetas
+                va = [ca0] + [f[1] for f in r["filas"]]
+                vb = [cb0] + [f[3] for f in r["filas"]]
+            fig4, ax4 = plt.subplots(figsize=(5, 3.5))
+            ii, w = np.arange(len(cats)), 0.38
+            ax4.bar(ii - w / 2, va, w, color=AZUL, label="CA")
+            ax4.bar(ii + w / 2, vb, w, color=CLARO, label="CB")
+            ax4.set_xticks(ii)
+            ax4.set_xticklabels(cats)
+            ax4.set_ylabel("Concentración (mol/L)")
+            ax4.set_title("Concentraciones de A y B")
+            estilo_grafica(fig4, ax4)
+            leyenda(ax4)
+            st.pyplot(fig4)
+            plt.close(fig4)
 
     with tarjeta("comparativas"):
         titulo_paso("C", "Comparativas", "Cómo cambian los resultados con τ y con el número de tanques.")
@@ -571,19 +731,19 @@ def pagina_resultados():
         with g1:
             taus = np.linspace(0.001, 2 * r["tau"], 200)
             fig2, ax2 = plt.subplots(figsize=(5, 3.5))
-            ax2.plot(taus, 100 * conversion_desde_tau(False, False, 1, ca0, taus, k, n),
+            ax2.plot(taus, 100 * conversion_desde_tau(False, False, 1, ca0, cb0, taus, k, nu, m, n),
                      label="RTFP", color=NAVY, linewidth=2)
-            ax2.plot(taus, 100 * conversion_desde_tau(True, False, 1, ca0, taus, k, n),
+            ax2.plot(taus, 100 * conversion_desde_tau(True, False, 1, ca0, cb0, taus, k, nu, m, n),
                      label="RTCA (N=1)", color=GRIS_AZUL, linestyle="--", linewidth=2)
             if N > 1 and not r["paralelo"]:
-                ax2.plot(taus, 100 * conversion_desde_tau(True, False, N, ca0, taus, k, n),
+                ax2.plot(taus, 100 * conversion_desde_tau(True, False, N, ca0, cb0, taus, k, nu, m, n),
                          label=f"RTCA en serie (N={N})", color=ACERO, linewidth=2)
             ax2.scatter([r["tau"]], [100 * r["x"]], color=NAVY, marker="D", s=70,
                         edgecolor=HUESO, linewidth=1.5, zorder=5, label="Punto actual")
             ax2.set_xlabel("τ total (min)")
-            ax2.set_ylabel("Conversión (%)")
+            ax2.set_ylabel("Conversión de A (%)")
             ax2.set_ylim(0, 105)
-            ax2.set_title(f"X vs. τ (n = {n:g})")
+            ax2.set_title(f"X vs. τ (m = {m:g}, n = {n:g})")
             estilo_grafica(fig2, ax2)
             leyenda(ax2)
             st.pyplot(fig2)
@@ -591,13 +751,13 @@ def pagina_resultados():
 
         with g2:
             ns = np.arange(1, 11)
-            x_ns = [100 * float(conversion_desde_tau(True, False, int(i), ca0, r["tau"], k, n)) for i in ns]
-            x_pfr = 100 * float(conversion_desde_tau(False, False, 1, ca0, r["tau"], k, n))
+            x_ns = [100 * float(conversion_desde_tau(True, False, int(i), ca0, cb0, r["tau"], k, nu, m, n)) for i in ns]
+            x_pfr = 100 * float(conversion_desde_tau(False, False, 1, ca0, cb0, r["tau"], k, nu, m, n))
             fig3, ax3 = plt.subplots(figsize=(5, 3.5))
             ax3.plot(ns, x_ns, "o-", color=ACERO, linewidth=2, label="RTCA en serie")
             ax3.axhline(x_pfr, color=NAVY, linestyle="--", linewidth=2, label="RTFP (límite N→∞)")
             ax3.set_xlabel("Número de tanques (N)")
-            ax3.set_ylabel("Conversión (%)")
+            ax3.set_ylabel("Conversión de A (%)")
             ax3.set_title(f"X vs. N (τ total = {r['tau']:.2f} min)")
             ax3.set_xticks(ns)
             estilo_grafica(fig3, ax3)
@@ -622,10 +782,12 @@ with tarjeta("pie"):
     st.markdown(
         """
         Integrantes.
-        - Andrés Hernandez Juan Pablo juanpah80@gmail.com 
-        - Escalante Perez Sundhury Sarahi sundhuryescalante14@gmail.com 
-        - Hernandez Perez Oscar Daniel  oscardanielhp21@gmail.com 
-        - León Salinas Emir Armando emirarmandoleonsalinas@gmail.com 
-        - Manzano Bermúdez Armando Eduardo armandomanzano2004@gmail.com 
+        - Andrés Hernandez Juan Pablo juanpah80@gmail.com 5535553163 @cl_ancyjp
+        - Escalante Perez Sundhury Sarahi sundhuryescalante14@gmail.com 5618498668 @tentoumushi_sun
+        - Hernandez Perez Oscar Daniel  oscardanielhp21@gmail.com 5611269476 @danielhp
+        - León Salinas Emir Armando emirarmandoleonsalinas@gmail.com 5618152683 @emir__armando
+        - Manzano Bermúdez Armando Eduardo armandomanzano2004@gmail.com 5528475075 @man_mo0n
+
         """
     )
+
