@@ -1,0 +1,8 @@
+# Colócalo en la carpeta .streamlit/ junto a Ingenieria_de_Reactores.py
+# (ruta final:  .streamlit/config.toml)
+[theme]
+base = "light"
+primaryColor = "#13315C"
+backgroundColor = "#F4F0E6"
+secondaryBackgroundColor = "#ECEAE3"
+textColor = "#0B2545"
