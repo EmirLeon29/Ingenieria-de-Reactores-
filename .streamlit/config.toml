@@ -2,7 +2,7 @@
 # (ruta final:  .streamlit/config.toml)
 [theme]
 base = "light"
-primaryColor = "#0ef021"
+primaryColor = "#13315C"
 backgroundColor = "#F4F0E6"
 secondaryBackgroundColor = "#ECEAE3"
 textColor = "#0B2545"
