@@ -782,11 +782,11 @@ with tarjeta("pie"):
     st.markdown(
         """
         Integrantes.
-        - Andrés Hernandez Juan Pablo juanpah80@gmail.com 5535553163 @cl_ancyjp
-        - Escalante Perez Sundhury Sarahi sundhuryescalante14@gmail.com 5618498668 @tentoumushi_sun
-        - Hernandez Perez Oscar Daniel  oscardanielhp21@gmail.com 5611269476 @danielhp
-        - León Salinas Emir Armando emirarmandoleonsalinas@gmail.com 5618152683 @emir__armando
-        - Manzano Bermúdez Armando Eduardo armandomanzano2004@gmail.com 5528475075 @man_mo0n
+        - Andrés Hernandez Juan Pablo juanpah80@gmail.com 
+        - Escalante Perez Sundhury Sarahi sundhuryescalante14@gmail.com 
+        - Hernandez Perez Oscar Daniel  oscardanielhp21@gmail.com 
+        - León Salinas Emir Armando emirarmandoleonsalinas@gmail.com 
+        - Manzano Bermúdez Armando Eduardo armandomanzano2004@gmail.com 
 
         """
     )
